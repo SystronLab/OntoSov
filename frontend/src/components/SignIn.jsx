@@ -37,27 +37,25 @@ const Card = styled(MuiCard)(({ theme }) => ({
 }));
 
 const SignInContainer = styled(Stack)(({ theme }) => ({
-  height: "calc((1 - var(--template-frame-height, 0)) * 100dvh)",
-  minHeight: "100%",
+  minHeight: "100vh",
   padding: theme.spacing(2),
+  position: "relative",
   [theme.breakpoints.up("sm")]: {
     padding: theme.spacing(4),
   },
-  content: '""',
-  display: "block",
-  position: "absolute",
-  zIndex: -1,
-  inset: 0,
-  backgroundImage:
-    "radial-gradient(ellipse at 50% 50%, hsl(210, 100%, 97%), hsl(0, 0%, 100%))",
-  backgroundRepeat: "no-repeat",
-  ...theme.applyStyles("dark", {
+  "&::before": {
+    content: '""',
+    display: "block",
+    position: "absolute",
+    zIndex: -1,
+    inset: 0,
     backgroundImage:
-      "radial-gradient(at 50% 50%, hsla(210, 100%, 16%, 0.5), hsl(220, 30%, 5%))",
-  }),
+      "radial-gradient(ellipse at 50% 50%, hsl(210, 100%, 97%), hsl(0, 0%, 100%))",
+    backgroundRepeat: "no-repeat",
+  },
 }));
 
-export default function SignIn(props) {  
+export default function SignIn(props) {
   const [emailError, setEmailError] = React.useState(false);
   const [emailErrorMessage, setEmailErrorMessage] = React.useState("");
   const [passwordError, setPasswordError] = React.useState(false);
@@ -84,19 +82,18 @@ export default function SignIn(props) {
     const password = document.getElementById("password").value;
 
     try {
-      const user = await login(email, password);  // Using AuthContext login
+      // Pass rememberMe to the login function
+      const user = await login(email, password, rememberMe);
 
-      if (rememberMe) {
-        localStorage.setItem("user", JSON.stringify(user));
-      } else {
-        sessionStorage.setItem("user", JSON.stringify(user));
-      }
-
+      // Navigate based on role
       navigate(user.role === "SUBJECT" ? "/subject" : "/controller");
     } catch (error) {
       console.error("Error during login:", error);
+      // Show error to user
+      setEmailError(true);
+      setEmailErrorMessage("Invalid email or password");
     }
-};
+  };
 
   const validateInputs = () => {
     const email = document.getElementById("email");

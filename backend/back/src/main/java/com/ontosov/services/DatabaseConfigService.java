@@ -2,6 +2,7 @@ package com.ontosov.services;
 
 import com.ontosov.dto.*;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import java.io.*;
 import java.nio.file.Files;
@@ -18,6 +19,9 @@ import java.util.stream.Collectors;
 @Service
 public class DatabaseConfigService {
     private static final String ONTOP_DIR = "src/main/resources/ontop/controllers/";
+
+    @Autowired
+    private OntopService ontopService;
 
     private String getControllerDir(Long controllerId) {
         return ONTOP_DIR + controllerId + "/";
@@ -44,9 +48,7 @@ public class DatabaseConfigService {
 
         // Check if this database already exists based on JDBC URL and name
         String existingId = findExistingDatabaseId(properties, configDTO);
-        String dbId = existingId != null ? existingId :
-                (configDTO.getId() != null ? configDTO.getId() :
-                        UUID.randomUUID().toString());
+        String dbId = existingId != null ? existingId : (configDTO.getId() != null ? configDTO.getId() : UUID.randomUUID().toString());
 
         // Remove any existing properties for this database
         removeExistingDatabase(properties, dbId);
@@ -69,6 +71,7 @@ public class DatabaseConfigService {
 
         // Set the ID in the DTO for reference
         configDTO.setId(dbId);
+        ontopService.invalidateControllerCache(controllerId);
     }
 
     private String findExistingDatabaseId(Properties properties, DatabaseConfigDTO newConfig) {
@@ -80,16 +83,14 @@ public class DatabaseConfigService {
             if (parts.length >= 3) {
                 String dbId = parts[1];
                 String propertyName = String.join(".", Arrays.copyOfRange(parts, 2, parts.length));
-                databaseConfigs.computeIfAbsent(dbId, k -> new HashMap<>())
-                        .put(propertyName, properties.getProperty(key));
+                databaseConfigs.computeIfAbsent(dbId, k -> new HashMap<>()).put(propertyName, properties.getProperty(key));
             }
         }
 
         // Look for matching database
         for (Map.Entry<String, Map<String, String>> entry : databaseConfigs.entrySet()) {
             Map<String, String> config = entry.getValue();
-            if (config.get("jdbc.url").equals(newConfig.getJdbcUrl()) &&
-                    config.get("name").equals(newConfig.getDatabaseName())) {
+            if (config.get("jdbc.url").equals(newConfig.getJdbcUrl()) && config.get("name").equals(newConfig.getDatabaseName())) {
                 return entry.getKey();
             }
         }
@@ -99,9 +100,7 @@ public class DatabaseConfigService {
 
     private void removeExistingDatabase(Properties properties, String dbId) {
         String prefix = "db." + dbId + ".";
-        properties.stringPropertyNames().stream()
-                .filter(key -> key.startsWith(prefix))
-                .collect(Collectors.toList()) // Collect to avoid concurrent modification
+        properties.stringPropertyNames().stream().filter(key -> key.startsWith(prefix)).collect(Collectors.toList()) // Collect to avoid concurrent modification
                 .forEach(properties::remove);
     }
 
@@ -120,11 +119,7 @@ public class DatabaseConfigService {
         StringBuilder obdaContent = new StringBuilder();
 
         // Add prefix declarations
-        obdaContent.append("[PrefixDeclaration]\n")
-                .append(":       http://example.org/resource#\n")
-                .append("schema: http://schema.org/\n")
-                .append("xsd:    http://www.w3.org/2001/XMLSchema#\n\n")
-                .append("[MappingDeclaration] @collection [[\n");
+        obdaContent.append("[PrefixDeclaration]\n").append(":       http://example.org/resource#\n").append("schema: http://schema.org/\n").append("xsd:    http://www.w3.org/2001/XMLSchema#\n\n").append("[MappingDeclaration] @collection [[\n");
 
         // Group mappings by main entity and identify relationships
         Map<String, List<SchemaMappingDTO>> propertyMappings = new HashMap<>();
@@ -134,8 +129,7 @@ public class DatabaseConfigService {
             if (mapping.getTargetTable() != null) {
                 relationshipMappings.add(mapping);
             } else {
-                propertyMappings.computeIfAbsent(mapping.getDatabaseTable(), k -> new ArrayList<>())
-                        .add(mapping);
+                propertyMappings.computeIfAbsent(mapping.getDatabaseTable(), k -> new ArrayList<>()).add(mapping);
             }
         }
 
@@ -160,13 +154,10 @@ public class DatabaseConfigService {
         String obdaPath = getObdaPath(controllerId, databaseName);
         Files.createDirectories(Paths.get(obdaPath).getParent());
         Files.writeString(Paths.get(obdaPath), obdaContent.toString());
+        ontopService.invalidateControllerCache(controllerId);
     }
 
-    private void generateEntityMapping(StringBuilder obdaContent,
-                                       String tableName,
-                                       String primaryKey,
-                                       String schemaClass,
-                                       List<SchemaMappingDTO> mappings) {
+    private void generateEntityMapping(StringBuilder obdaContent, String tableName, String primaryKey, String schemaClass, List<SchemaMappingDTO> mappings) {
         StringBuilder target = new StringBuilder();
         target.append(String.format(":%s/{%s} a schema:%s", schemaClass, primaryKey, schemaClass));
 
@@ -174,24 +165,15 @@ public class DatabaseConfigService {
         source.append("SELECT ").append(primaryKey);
 
         for (SchemaMappingDTO mapping : mappings) {
-            target.append(String.format(" ; schema:%s {%s}",
-                    mapping.getSchemaProperty(),
-                    mapping.getDatabaseColumn()));
+            target.append(String.format(" ; schema:%s {%s}", mapping.getSchemaProperty(), mapping.getDatabaseColumn()));
             source.append(", ").append(mapping.getDatabaseColumn());
         }
         target.append(" .\n");
 
-        obdaContent.append(String.format("mappingId %s_mapping\n", tableName))
-                .append("target  ").append(target)
-                .append("source  ").append(source)
-                .append(" FROM ").append(tableName)
-                .append("\n\n");
+        obdaContent.append(String.format("mappingId %s_mapping\n", tableName)).append("target  ").append(target).append("source  ").append(source).append(" FROM ").append(tableName).append("\n\n");
     }
 
-    private void generateRelationshipMapping(StringBuilder obdaContent,
-                                             SchemaMappingDTO mapping,
-                                             DatabaseConfigDTO config,
-                                             Map<String, List<SchemaMappingDTO>> propertyMappings) {
+    private void generateRelationshipMapping(StringBuilder obdaContent, SchemaMappingDTO mapping, DatabaseConfigDTO config, Map<String, List<SchemaMappingDTO>> propertyMappings) {
         String sourceTable = mapping.getDatabaseTable();
         String targetTable = mapping.getTargetTable();
         String sourcePrimaryKey = getPrimaryKeyColumn(config, sourceTable);
@@ -203,20 +185,7 @@ public class DatabaseConfigService {
 
         String mappingId = String.format("%s_%s_rel", sourceTable, targetTable);
 
-        obdaContent.append(String.format("mappingId %s\n", mappingId))
-                .append(String.format("target  :%s/{%s} schema:%s :%s/{%s} .\n",
-                        sourceSchemaClass, sourcePrimaryKey,
-                        mapping.getSchemaProperty(),
-                        targetSchemaClass, targetPrimaryKey))
-                .append("source  ")
-                .append(String.format("SELECT s.%s, t.%s FROM %s s JOIN %s t ON s.%s = t.%s",
-                        sourcePrimaryKey,
-                        targetPrimaryKey,
-                        sourceTable,
-                        targetTable,
-                        mapping.getDatabaseColumn(),
-                        mapping.getTargetKey()))
-                .append("\n\n");
+        obdaContent.append(String.format("mappingId %s\n", mappingId)).append(String.format("target  :%s/{%s} schema:%s :%s/{%s} .\n", sourceSchemaClass, sourcePrimaryKey, mapping.getSchemaProperty(), targetSchemaClass, targetPrimaryKey)).append("source  ").append(String.format("SELECT s.%s, t.%s FROM %s s JOIN %s t ON s.%s = t.%s", sourcePrimaryKey, targetPrimaryKey, sourceTable, targetTable, mapping.getDatabaseColumn(), mapping.getTargetKey())).append("\n\n");
     }
 
     private String getSchemaClassForTable(String tableName, Map<String, List<SchemaMappingDTO>> propertyMappings) {
@@ -228,10 +197,7 @@ public class DatabaseConfigService {
     }
 
     private boolean hasUserIdColumn(DatabaseConfigDTO config, String tableName) {
-        try (Connection conn = DriverManager.getConnection(
-                config.getJdbcUrl(),
-                config.getUsername(),
-                config.getPassword())) {
+        try (Connection conn = DriverManager.getConnection(config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
             DatabaseMetaData metaData = conn.getMetaData();
             ResultSet columns = metaData.getColumns(null, null, tableName, "user_id");
             return columns.next();
@@ -384,32 +350,18 @@ public class DatabaseConfigService {
     public List<TableMetadataDTO> getDatabaseTables(DatabaseConfigDTO config) {
         List<TableMetadataDTO> tables = new ArrayList<>();
 
-        try (Connection connection = DriverManager.getConnection(
-                config.getJdbcUrl(),
-                config.getUsername(),
-                config.getPassword()
-        )) {
+        try (Connection connection = DriverManager.getConnection(config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
             DatabaseMetaData metaData = connection.getMetaData();
 
             // Fetch tables
-            ResultSet rs = metaData.getTables(
-                    connection.getCatalog(),
-                    null,
-                    "%",
-                    new String[]{"TABLE"}
-            );
+            ResultSet rs = metaData.getTables(connection.getCatalog(), null, "%", new String[]{"TABLE"});
 
             while (rs.next()) {
                 String tableName = rs.getString("TABLE_NAME");
                 TableMetadataDTO tableMetadata = new TableMetadataDTO(tableName);
 
                 // Fetch columns for each table
-                ResultSet columns = metaData.getColumns(
-                        connection.getCatalog(),
-                        null,
-                        tableName,
-                        "%"
-                );
+                ResultSet columns = metaData.getColumns(connection.getCatalog(), null, tableName, "%");
 
                 while (columns.next()) {
                     String columnName = columns.getString("COLUMN_NAME");
@@ -427,10 +379,7 @@ public class DatabaseConfigService {
     }
 
     private String getPrimaryKeyColumn(DatabaseConfigDTO config, String tableName) {
-        try (Connection conn = DriverManager.getConnection(
-                config.getJdbcUrl(),
-                config.getUsername(),
-                config.getPassword())) {
+        try (Connection conn = DriverManager.getConnection(config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
             DatabaseMetaData metaData = conn.getMetaData();
             ResultSet rs = metaData.getPrimaryKeys(null, null, tableName);
             if (rs.next()) {
@@ -447,11 +396,7 @@ public class DatabaseConfigService {
             System.out.println("Testing connection with URL: " + config.getJdbcUrl());
             System.out.println("Username: " + config.getUsername());
             Class.forName(getJdbcDriver(config.getDatabaseType())); // Add this line to ensure driver is loaded
-            Connection connection = DriverManager.getConnection(
-                    config.getJdbcUrl(),
-                    config.getUsername(),
-                    config.getPassword()
-            );
+            Connection connection = DriverManager.getConnection(config.getJdbcUrl(), config.getUsername(), config.getPassword());
             connection.close();
             return true;
         } catch (Exception e) {
@@ -459,6 +404,108 @@ public class DatabaseConfigService {
             e.printStackTrace();
             return false;
         }
+    }
+
+    public String resolveSchemaOrgProperty(
+            Long controllerId,
+            String databaseId,
+            String tableName,
+            String columnName
+    ) throws IOException {
+        String obdaPath = getObdaPath(controllerId, getDatabaseNameFromId(controllerId, databaseId));
+
+        if (!Files.exists(Paths.get(obdaPath))) {
+            return null;
+        }
+
+        List<String> lines = Files.readAllLines(Paths.get(obdaPath));
+
+        // Look for the mapping for this specific table and column
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i).trim();
+
+            // Check if this is a mappingId line for our table
+            if (line.startsWith("mappingId") && line.contains(tableName)) {
+                // Look at the target line (next line after mappingId)
+                if (i + 1 < lines.size()) {
+                    String targetLine = lines.get(i + 1).trim();
+
+                    // Check if this mapping includes our column
+                    if (targetLine.contains("{" + columnName + "}")) {
+                        // Extract the Schema.org property
+                        // Pattern: schema:propertyName {columnName}
+                        Pattern pattern = Pattern.compile("schema:(\\w+)\\s+\\{" + columnName + "\\}");
+                        Matcher matcher = pattern.matcher(targetLine);
+                        if (matcher.find()) {
+                            return matcher.group(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Resolve table name to Schema.org entity type by parsing OBDA mapping
+     * Example: "medical_records" table -> "MedicalEntity" entity type
+     */
+    public String resolveEntityTypeFromTable(
+            Long controllerId,
+            String databaseId,
+            String tableName
+    ) throws IOException {
+        String obdaPath = getObdaPath(controllerId, getDatabaseNameFromId(controllerId, databaseId));
+
+        if (!Files.exists(Paths.get(obdaPath))) {
+            return null;
+        }
+
+        List<String> lines = Files.readAllLines(Paths.get(obdaPath));
+
+        // Look for the mapping for this specific table
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i).trim();
+
+            // Check if this is a mappingId line for our table
+            if (line.startsWith("mappingId") && line.contains(tableName)) {
+                // Look at the target line (next line after mappingId)
+                if (i + 1 < lines.size()) {
+                    String targetLine = lines.get(i + 1).trim();
+
+                    // Extract entity type from target line
+                    // Pattern: :EntityType/{primary_key} a schema:EntityType
+                    // Example: :MedicalEntity/{record_id} a schema:MedicalEntity
+
+                    // First pattern: :EntityType/{...}
+                    Pattern pattern1 = Pattern.compile(":(\\w+)/\\{");
+                    Matcher matcher1 = pattern1.matcher(targetLine);
+                    if (matcher1.find()) {
+                        return matcher1.group(1);
+                    }
+
+                    // Second pattern: a schema:EntityType
+                    Pattern pattern2 = Pattern.compile("a schema:(\\w+)");
+                    Matcher matcher2 = pattern2.matcher(targetLine);
+                    if (matcher2.find()) {
+                        return matcher2.group(1);
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    // Helper method to get database name from UUID
+    private String getDatabaseNameFromId(Long controllerId, String databaseId) throws IOException {
+        List<DatabaseConfigDTO> databases = getDatabasesForController(controllerId);
+        return databases.stream()
+                .filter(db -> db.getId().equals(databaseId))
+                .findFirst()
+                .map(DatabaseConfigDTO::getDatabaseName)
+                .orElse(null);
     }
 
     public void deleteDatabaseConfig(String dbId, Long controllerId) throws IOException {
@@ -474,9 +521,7 @@ public class DatabaseConfigService {
 
         // Remove all properties for this database
         String prefix = "db." + dbId;
-        List<String> keysToRemove = properties.stringPropertyNames().stream()
-                .filter(key -> key.startsWith(prefix))
-                .collect(Collectors.toList());
+        List<String> keysToRemove = properties.stringPropertyNames().stream().filter(key -> key.startsWith(prefix)).collect(Collectors.toList());
 
         keysToRemove.forEach(properties::remove);
 
@@ -488,5 +533,6 @@ public class DatabaseConfigService {
                 properties.store(writer, "Database configurations for controller " + controllerId);
             }
         }
+        ontopService.invalidateControllerCache(controllerId);
     }
 }

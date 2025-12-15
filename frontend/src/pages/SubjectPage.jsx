@@ -2,6 +2,10 @@ import React, { useState, useEffect, useContext } from "react";
 import { AuthContext } from "../components/AuthContext";
 import PolicyGroupsManager from "../components/PolicyGroupsManager";
 import PolicyDetailsDialog from "../components/PolicyDetailsDialog";
+import SubjectAccessHistory from "../components/SubjectAccessHistory";
+import SkeletonSubjectLoading from "../components/SkeletonSubjectLoading";
+import DataExport from "../components/DataExport";
+import ProtectAllDataDialog from "../components/ProtectAllDataDialog";
 import {
   Box,
   Typography,
@@ -14,11 +18,9 @@ import {
   Paper,
   Card,
   CardContent,
-  CardHeader,
   IconButton,
   Tooltip,
   Grid,
-  Stack,
   Chip,
   CircularProgress,
   Alert,
@@ -31,25 +33,25 @@ import {
   LinearProgress,
   Tabs,
   Tab,
+  TablePagination,
   tableCellClasses,
   styled,
-  Divider,
+  Snackbar
 } from "@mui/material";
 import {
   Lock,
   LockOpen,
   Security,
   Search,
-  Visibility,
-  Storage,
-  BarChart,
-  MoreVert,
-  DataUsage,
-  FilterList,
+  DataUsage as DataUsageIcon,
+  History as HistoryIcon,
+  Business as BusinessIcon,
+  Download as DownloadIcon,
+  Lock as LockIcon
 } from "@mui/icons-material";
 import AddModeratorIcon from "@mui/icons-material/AddModerator";
 
-// Styled components for enhanced visuals
+// Styled components
 const StyledTableCell = styled(TableCell)(({ theme }) => ({
   [`&.${tableCellClasses.head}`]: {
     backgroundColor: theme.palette.primary.light,
@@ -70,29 +72,20 @@ const StyledTableRow = styled(TableRow)(({ theme }) => ({
   },
 }));
 
-const ProgressBar = ({ value, color = "primary" }) => (
-  <Box
-    sx={{
-      position: "relative",
-      display: "inline-flex",
-      alignItems: "center",
-      width: 100,
-    }}
-  >
-    <LinearProgress
-      variant="determinate"
-      value={value}
-      color={color}
-      sx={{ width: "100%", height: 8, borderRadius: 5 }}
-    />
-    <Typography
-      variant="caption"
-      sx={{ position: "absolute", right: -35, color: "text.secondary" }}
+// TabPanel component
+function TabPanel({ children, value, index, ...other }) {
+  return (
+    <div
+      role="tabpanel"
+      hidden={value !== index}
+      id={`subject-tabpanel-${index}`}
+      aria-labelledby={`subject-tab-${index}`}
+      {...other}
     >
-      {Math.round(value)}%
-    </Typography>
-  </Box>
-);
+      {value === index && <Box sx={{ py: 3 }}>{children}</Box>}
+    </div>
+  );
+}
 
 const SubjectPage = () => {
   const { user } = useContext(AuthContext);
@@ -108,6 +101,15 @@ const SubjectPage = () => {
   const [searchTerms, setSearchTerms] = useState({});
   const [filterTabs, setFilterTabs] = useState({});
   const [selectedDataForPolicy, setSelectedDataForPolicy] = useState(null);
+  const [currentTab, setCurrentTab] = useState(0);
+  const [snackbar, setSnackbar] = useState({
+    open: false,
+    message: "",
+    severity: "info",
+  });
+  const [protectAllDialogOpen, setProtectAllDialogOpen] = useState(false);
+  const [sourcePages, setSourcePages] = useState({});
+  const [sourceRowsPerPage, setSourceRowsPerPage] = useState({});
 
   useEffect(() => {
     fetchData();
@@ -163,7 +165,7 @@ const SubjectPage = () => {
         setPolicyGroups(data);
       }
     } catch (err) {
-      console.error("Error fetching policies:", err);
+      console.error("Error fetching policy groups:", err);
     }
   };
 
@@ -181,30 +183,40 @@ const SubjectPage = () => {
     }
   };
 
-  // Helper to check if property is protected
   const isPropertyProtected = (source, property) => {
     for (const groupId in policyStatus) {
       const sourceMap = policyStatus[groupId];
-      if (sourceMap && sourceMap[source] && sourceMap[source][property]) {
+      if (
+        sourceMap &&
+        sourceMap[source] &&
+        sourceMap[source][property] &&
+        Object.keys(sourceMap[source][property]).some(
+          (key) => !key.startsWith("__")
+        )
+      ) {
         return true;
       }
     }
     return false;
   };
 
-  // Helper functions for entity-level privacy
   const isEntityProtected = (source, entityType, entityId) => {
-    // TODO: Implement entity-level protection checking
-    return false; // Placeholder for now
+    for (const groupId in policyStatus) {
+      const sourceMap = policyStatus[groupId];
+      if (
+        sourceMap &&
+        sourceMap[source] &&
+        sourceMap[source][entityId] &&
+        Object.keys(sourceMap[source][entityId]).some(
+          (key) => !key.startsWith("__")
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
 
-  const handleApplyPolicyToEntity = (source, entityType, entityId) => {
-    console.log(`Apply policy to entity: ${entityType} ${entityId} in ${source}`);
-    setPolicyDialogOpen(true);
-    setSelectedDataForPolicy({ source, entityType, entityId, isEntity: true });
-  };
-
-  // Helper to get policy info
   const getPolicyInfo = (source, property) => {
     const policies = [];
     for (const groupId in policyStatus) {
@@ -226,6 +238,7 @@ const SubjectPage = () => {
             constraints: policyGroup.constraints,
             consequences: policyGroup.consequences,
             aiRestrictions: policyGroup.aiRestrictions,
+            transformations: policyGroup.transformations,
           });
         } else {
           policies.push({
@@ -236,8 +249,302 @@ const SubjectPage = () => {
         }
       }
     }
-
     return policies;
+  };
+
+  const getEntityPolicyInfo = (source, entityId) => {
+    const policies = [];
+    for (const groupId in policyStatus) {
+      const sourceMap = policyStatus[groupId];
+      if (sourceMap && sourceMap[source] && sourceMap[source][entityId]) {
+        const normalizedGroupId = groupId.includes("#")
+          ? groupId.split("#")[1]
+          : groupId;
+
+        const policyGroup = policyGroups.find(
+          (pg) => pg.id === normalizedGroupId
+        );
+
+        if (policyGroup) {
+          policies.push({
+            groupId: normalizedGroupId,
+            groupName: policyGroup.name,
+            actions: sourceMap[source][entityId],
+            constraints: policyGroup.constraints,
+            consequences: policyGroup.consequences,
+            aiRestrictions: policyGroup.aiRestrictions,
+            transformations: policyGroup.transformations,
+          });
+        } else {
+          policies.push({
+            groupId: normalizedGroupId,
+            groupName: "Unknown Policy",
+            actions: sourceMap[source][entityId],
+          });
+        }
+      }
+    }
+    return policies;
+  };
+
+  const calculateProtectionStats = () => {
+    let totalFields = 0;
+    let protectedFields = 0;
+
+    Object.entries(data).forEach(([source, sourceData]) => {
+      Object.entries(sourceData).forEach(([entityType, entityData]) => {
+        if (entityType === "Person") {
+          const personProperties = Object.keys(entityData);
+          totalFields += personProperties.length;
+          protectedFields += personProperties.filter((property) =>
+            isPropertyProtected(source, property)
+          ).length;
+        } else {
+          if (Array.isArray(entityData)) {
+            totalFields += entityData.length;
+            protectedFields += entityData.filter((entity) =>
+              isEntityProtected(source, entityType, entity.entityId)
+            ).length;
+          }
+        }
+      });
+    });
+
+    return {
+      totalFields,
+      protectedFields,
+      protectionPercentage:
+        totalFields > 0 ? Math.round((protectedFields / totalFields) * 100) : 0,
+    };
+  };
+
+  const renderSourceDataAsTable = (
+    source,
+    sourceData,
+    searchTerm,
+    filterTab
+  ) => {
+    const rows = [];
+
+    // 1. Person data first (property-level privacy)
+    if (sourceData.Person) {
+      rows.push(
+        <StyledTableRow
+          key="person-header"
+          sx={{ backgroundColor: "primary.50" }}
+        >
+          <StyledTableCell colSpan={4}>
+            <Typography
+              variant="subtitle2"
+              fontWeight="bold"
+              color="primary.main"
+            >
+              Personal Profile Data
+            </Typography>
+          </StyledTableCell>
+        </StyledTableRow>
+      );
+
+      Object.entries(sourceData.Person).forEach(([property, value]) => {
+        const matchesSearch =
+          property.toLowerCase().includes(searchTerm.toLowerCase()) ||
+          value.toString().toLowerCase().includes(searchTerm.toLowerCase());
+        if (!matchesSearch) return;
+
+        const isProtected = isPropertyProtected(source, property);
+        if (filterTab === 1 && !isProtected) return;
+        if (filterTab === 2 && isProtected) return;
+
+        const policies = getPolicyInfo(source, property);
+        let policyDisplay = "";
+        if (policies.length === 1) {
+          policyDisplay = policies[0].groupName;
+        } else if (policies.length > 1) {
+          policyDisplay = `${policies[0].groupName} (+${policies.length - 1})`;
+        }
+
+        rows.push(
+          <StyledTableRow key={`Person-${property}`}>
+            <TableCell>{property}</TableCell>
+            <TableCell>{value.toString()}</TableCell>
+            <TableCell align="right">
+              {isProtected && (
+                <Typography variant="body2" color="primary">
+                  {policyDisplay}
+                </Typography>
+              )}
+            </TableCell>
+            <TableCell align="center">
+              <Tooltip
+                title={
+                  isProtected
+                    ? "Protected - Click for details"
+                    : "Click to apply policy"
+                }
+              >
+                <IconButton
+                  size="small"
+                  onClick={() => {
+                    if (isProtected) {
+                      handleShowPolicyDetails(source, property);
+                    } else {
+                      setPolicyDialogOpen(true);
+                      setSelectedDataForPolicy({
+                        source: source,
+                        property: property,
+                      });
+                    }
+                  }}
+                >
+                  {isProtected ? (
+                    <Lock fontSize="small" color="primary" />
+                  ) : (
+                    <LockOpen fontSize="small" color="action" />
+                  )}
+                </IconButton>
+              </Tooltip>
+            </TableCell>
+          </StyledTableRow>
+        );
+      });
+    }
+
+    // 2. Transactional data (entity-level privacy)
+    const transactionalEntityTypes = Object.keys(sourceData).filter(
+      (entityType) =>
+        entityType !== "Person" && Array.isArray(sourceData[entityType])
+    );
+
+    if (transactionalEntityTypes.length > 0) {
+      rows.push(
+        <StyledTableRow
+          key="transactional-header"
+          sx={{ backgroundColor: "secondary.50" }}
+        >
+          <StyledTableCell colSpan={4}>
+            <Typography
+              variant="subtitle2"
+              fontWeight="bold"
+              color="secondary.main"
+            >
+              Personal Transactional Data
+            </Typography>
+          </StyledTableCell>
+        </StyledTableRow>
+      );
+
+      transactionalEntityTypes.forEach((entityType) => {
+        const entityData = sourceData[entityType];
+
+        entityData.forEach((entity, index) => {
+          const matchesSearch = Object.entries(entity.properties).some(
+            ([property, value]) =>
+              property.toLowerCase().includes(searchTerm.toLowerCase()) ||
+              value.toString().toLowerCase().includes(searchTerm.toLowerCase())
+          );
+          if (!matchesSearch) return;
+
+          const isProtected = isEntityProtected(
+            source,
+            entityType,
+            entity.entityId
+          );
+          if (filterTab === 1 && !isProtected) return;
+          if (filterTab === 2 && isProtected) return;
+
+          const propertyText = Object.entries(entity.properties)
+            .map(([prop, val]) => `${prop}: ${val}`)
+            .join(" • ");
+
+          rows.push(
+            <StyledTableRow key={entity.entityId}>
+              <TableCell>
+                <Chip
+                  label={`${entityType} #${index + 1}`}
+                  size="small"
+                  color={isProtected ? "primary" : "default"}
+                  variant={isProtected ? "filled" : "outlined"}
+                />
+              </TableCell>
+              <TableCell>{propertyText}</TableCell>
+              <TableCell align="right">
+                {isProtected &&
+                  (() => {
+                    const entityPolicies = getEntityPolicyInfo(
+                      source,
+                      entity.entityId
+                    );
+                    let policyDisplay = "";
+
+                    if (entityPolicies.length === 1) {
+                      policyDisplay = entityPolicies[0].groupName;
+                    } else if (entityPolicies.length > 1) {
+                      policyDisplay = `${entityPolicies[0].groupName} (+${entityPolicies.length - 1
+                        })`;
+                    } else {
+                      policyDisplay = "Protected";
+                    }
+
+                    return (
+                      <Typography variant="body2" color="primary">
+                        {policyDisplay}
+                      </Typography>
+                    );
+                  })()}
+              </TableCell>
+              <TableCell align="center">
+                <Tooltip
+                  title={
+                    isProtected
+                      ? "Protected entity - Click for details"
+                      : "Click to apply policy"
+                  }
+                >
+                  <IconButton
+                    size="small"
+                    onClick={() => {
+                      if (isProtected) {
+                        handleShowEntityPolicyDetails(
+                          source,
+                          entityType,
+                          entity.entityId
+                        );
+                      } else {
+                        handleApplyPolicyToEntity(
+                          source,
+                          entityType,
+                          entity.entityId
+                        );
+                      }
+                    }}
+                  >
+                    {isProtected ? (
+                      <Lock fontSize="small" color="primary" />
+                    ) : (
+                      <LockOpen fontSize="small" color="action" />
+                    )}
+                  </IconButton>
+                </Tooltip>
+              </TableCell>
+            </StyledTableRow>
+          );
+        });
+      });
+    }
+
+    if (rows.length === 0) {
+      return (
+        <TableRow>
+          <TableCell colSpan={4} align="center">
+            <Typography variant="body2" color="text.secondary" sx={{ py: 2 }}>
+              No matching data found
+            </Typography>
+          </TableCell>
+        </TableRow>
+      );
+    }
+
+    return rows;
   };
 
   const handleShowPolicyDetails = (source, property) => {
@@ -263,16 +570,47 @@ const SubjectPage = () => {
       ...prev,
       [source]: term,
     }));
+    // Reset to first page when search changes
+    setSourcePages((prev) => ({
+      ...prev,
+      [source]: 0,
+    }));
   };
 
-  const handleTabChange = (source, tab) => {
+  const handleTabChange = (event, newValue) => {
+    setCurrentTab(newValue);
+  };
+
+  const handleFilterTabChange = (source, tab) => {
     setFilterTabs((prev) => ({
       ...prev,
       [source]: tab,
     }));
+    // Reset to first page when filter changes
+    setSourcePages((prev) => ({
+      ...prev,
+      [source]: 0,
+    }));
   };
 
-  // Helper to format source name
+  const handleSourcePageChange = (source, newPage) => {
+    setSourcePages((prev) => ({
+      ...prev,
+      [source]: newPage,
+    }));
+  };
+
+  const handleSourceRowsPerPageChange = (source, event) => {
+    setSourceRowsPerPage((prev) => ({
+      ...prev,
+      [source]: parseInt(event.target.value, 10),
+    }));
+    setSourcePages((prev) => ({
+      ...prev,
+      [source]: 0,
+    }));
+  };
+
   const formatSourceName = (source) => {
     const parts = source.split(" - ");
     if (parts.length === 2) {
@@ -291,197 +629,53 @@ const SubjectPage = () => {
     return source;
   };
 
-  // Calculate overall protection stats
-  const calculateProtectionStats = () => {
-    let totalFields = 0;
-    let protectedFields = 0;
-
-    Object.entries(data).forEach(([source, sourceData]) => {
-      Object.entries(sourceData).forEach(([entityType, entityData]) => {
-        if (entityType === "Person") {
-          const personProperties = Object.keys(entityData);
-          totalFields += personProperties.length;
-          protectedFields += personProperties.filter(property => 
-            isPropertyProtected(source, property)
-          ).length;
-        } else {
-          if (Array.isArray(entityData)) {
-            totalFields += entityData.length;
-            protectedFields += entityData.filter(entity => 
-              isEntityProtected(source, entityType, entity.entityId)
-            ).length;
-          }
-        }
+  const handleShowEntityPolicyDetails = (source, entityType, entityId) => {
+    const policies = getEntityPolicyInfo(source, entityId);
+    if (policies.length > 0) {
+      setSelectedPolicyDetails({
+        source,
+        entityType,
+        entityId,
+        type: "entity",
+        policies,
       });
-    });
-
-    return {
-      totalFields,
-      protectedFields,
-      protectionPercentage:
-        totalFields > 0 ? (protectedFields / totalFields) * 100 : 0,
-    };
+      setPolicyDetailsOpen(true);
+    }
   };
 
-  // Render all data in a single table with proper separation
-  const renderSourceDataAsTable = (source, sourceData, searchTerm, filterTab) => {
-    const rows = [];
-    
-    // 1. Person data first (property-level privacy)
-    if (sourceData.Person) {
-      // Add section header
-      rows.push(
-        <StyledTableRow key="person-header" sx={{ backgroundColor: "primary.50" }}>
-          <StyledTableCell colSpan={4}>
-            <Typography variant="subtitle2" fontWeight="bold" color="primary.main">
-              Personal Information
-            </Typography>
-          </StyledTableCell>
-        </StyledTableRow>
-      );
+  const handleApplyPolicyToEntity = (source, entityType, entityId) => {
+    setPolicyDialogOpen(true);
+    setSelectedDataForPolicy({
+      type: "entity",
+      source: source,
+      entityType: entityType,
+      entityId: entityId,
+    });
+  };
 
-      Object.entries(sourceData.Person).forEach(([property, value]) => {
-        const matchesSearch = property.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                             value.toString().toLowerCase().includes(searchTerm.toLowerCase());
-        if (!matchesSearch) return;
-        
-        const isProtected = isPropertyProtected(source, property);
-        if (filterTab === 1 && !isProtected) return;
-        if (filterTab === 2 && isProtected) return;
-        
-        const policies = getPolicyInfo(source, property);
-        let policyDisplay = "";
-        if (policies.length === 1) {
-          policyDisplay = policies[0].groupName;
-        } else if (policies.length > 1) {
-          policyDisplay = `${policies[0].groupName} (+${policies.length - 1})`;
-        }
-        
-        rows.push(
-          <StyledTableRow key={`Person-${property}`}>
-            <TableCell>{property}</TableCell>
-            <TableCell>{value.toString()}</TableCell>
-            <TableCell align="right">
-              {isProtected && (
-                <Typography variant="body2" color="primary">{policyDisplay}</Typography>
-              )}
-            </TableCell>
-            <TableCell align="center">
-              <Tooltip title={isProtected ? "Protected - Click for details" : "Click to apply policy"}>
-                <IconButton
-                  size="small"
-                  onClick={() => {
-                    if (isProtected) {
-                      handleShowPolicyDetails(source, property);
-                    } else {
-                      setPolicyDialogOpen(true);
-                      setSelectedDataForPolicy({ source: source, property: property });
-                    }
-                  }}
-                >
-                  {isProtected ? <Lock fontSize="small" color="primary" /> : <LockOpen fontSize="small" color="action" />}
-                </IconButton>
-              </Tooltip>
-            </TableCell>
-          </StyledTableRow>
-        );
-      });
-    }
-    
-    // 2. Transactional data (entity-level privacy)
-    const transactionalEntityTypes = Object.keys(sourceData).filter(entityType => 
-      entityType !== "Person" && Array.isArray(sourceData[entityType])
-    );
-    
-    if (transactionalEntityTypes.length > 0) {
-      // Add section header
-      rows.push(
-        <StyledTableRow key="transactional-header" sx={{ backgroundColor: "secondary.50" }}>
-          <StyledTableCell colSpan={4}>
-            <Typography variant="subtitle2" fontWeight="bold" color="secondary.main">
-              Transactional Data
-            </Typography>
-          </StyledTableCell>
-        </StyledTableRow>
-      );
+  const handleProtectAllSuccess = async (message, severity) => {
+    console.log("=== BULK ASSIGNMENT SUCCESS CALLBACK ===");
+    console.log("Message:", message);
+    console.log("Severity:", severity);
 
-      transactionalEntityTypes.forEach(entityType => {
-        const entityData = sourceData[entityType];
-        
-        entityData.forEach((entity, index) => {
-          const matchesSearch = Object.entries(entity.properties).some(([property, value]) => 
-            property.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            value.toString().toLowerCase().includes(searchTerm.toLowerCase())
-          );
-          if (!matchesSearch) return;
-          
-          const isProtected = isEntityProtected(source, entityType, entity.entityId);
-          if (filterTab === 1 && !isProtected) return;
-          if (filterTab === 2 && isProtected) return;
-          
-          // Create a single row with all properties
-          const propertyText = Object.entries(entity.properties)
-            .map(([prop, val]) => `${prop}: ${val}`)
-            .join(" • ");
-          
-          rows.push(
-            <StyledTableRow key={entity.entityId}>
-              <TableCell>
-                <Chip 
-                  label={`${entityType} #${index + 1}`} 
-                  size="small" 
-                  color={isProtected ? "primary" : "default"} 
-                  variant={isProtected ? "filled" : "outlined"}
-                />
-              </TableCell>
-              <TableCell>{propertyText}</TableCell>
-              <TableCell align="right">
-                {isProtected && <Typography variant="body2" color="primary">Protected</Typography>}
-              </TableCell>
-              <TableCell align="center">
-                <Tooltip title={isProtected ? "Protected entity" : "Click to apply policy"}>
-                  <IconButton
-                    size="small"
-                    onClick={() => handleApplyPolicyToEntity(source, entityType, entity.entityId)}
-                  >
-                    {isProtected ? <Lock fontSize="small" color="primary" /> : <LockOpen fontSize="small" color="action" />}
-                  </IconButton>
-                </Tooltip>
-              </TableCell>
-            </StyledTableRow>
-          );
-        });
-      });
-    }
-    
-    if (rows.length === 0) {
-      return (
-        <TableRow>
-          <TableCell colSpan={4} align="center">
-            <Typography variant="body2" color="text.secondary" sx={{ py: 2 }}>
-              No matching data found
-            </Typography>
-          </TableCell>
-        </TableRow>
-      );
-    }
-    
-    return rows;
+    setSnackbar({
+      open: true,
+      message,
+      severity,
+    });
+
+    // Small delay to ensure backend has completed
+    await new Promise(resolve => setTimeout(resolve, 500));
+
+    // Refresh policy status to update the UI
+    console.log("Refreshing policy status after bulk assignment...");
+    await fetchPolicyStatus();
+
+    console.log("Policy status refreshed");
   };
 
   if (loading) {
-    return (
-      <Box
-        sx={{
-          display: "flex",
-          justifyContent: "center",
-          alignItems: "center",
-          height: "100vh",
-        }}
-      >
-        <CircularProgress />
-      </Box>
-    );
+    return <SkeletonSubjectLoading />;
   }
 
   if (error) {
@@ -508,7 +702,7 @@ const SubjectPage = () => {
     >
       <Box sx={{ maxWidth: "1200px", margin: "0 auto", p: 3 }}>
         <Box sx={{ mb: 4, mt: 2 }}>
-          <Grid container spacing={2} alignItems="center">
+          <Grid container spacing={2} alignItems="center" sx={{ mb: 3 }}>
             <Grid item>
               <Box
                 sx={{
@@ -529,16 +723,16 @@ const SubjectPage = () => {
               <Box>
                 <Typography
                   variant="h4"
-                  fontWeight="bold"
                   sx={{
-                    background: "linear-gradient(90deg, #1565c0, #1565c0)",
-                    backgroundClip: "text",
-                    WebkitBackgroundClip: "text",
-                    WebkitTextFillColor: "transparent",
-                    textFillColor: "transparent",
+                    fontWeight: 600,
+                    color: "#1a1a1a",
+                    letterSpacing: "-1px",
                   }}
                 >
-                  Personal Data Dashboard
+                  Personal Data{" "}
+                  <Box component="span" sx={{ color: "primary.main" }}>
+                    Dashboard
+                  </Box>
                 </Typography>
                 <Typography variant="subtitle1" color="text.secondary">
                   Manage privacy policies for your personal information
@@ -548,211 +742,473 @@ const SubjectPage = () => {
             <Grid item>
               <Button
                 variant="contained"
-                color="primary"
                 startIcon={<AddModeratorIcon />}
                 onClick={() => setPolicyDialogOpen(true)}
-                sx={{
-                  px: 3,
-                  py: 1,
-                  borderRadius: 2,
-                  boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
-                }}
+                size="large"
+                sx={{ boxShadow: 2 }}
               >
                 Manage Policies
               </Button>
             </Grid>
           </Grid>
+
+          <Box sx={{ borderBottom: 1, borderColor: "divider" }}>
+            <Tabs
+              value={currentTab}
+              onChange={handleTabChange}
+              aria-label="subject tabs"
+            >
+              <Tab
+                icon={<DataUsageIcon />}
+                label="My Data"
+                iconPosition="start"
+              />
+              <Tab
+                icon={<HistoryIcon />}
+                label="Access History"
+                iconPosition="start"
+              />
+            </Tabs>
+          </Box>
         </Box>
 
-        {/* Protection Summary */}
-        <Card variant="outlined" sx={{ mb: 3 }}>
-          <CardContent>
-            <Grid container spacing={2} alignItems="center">
-              <Grid item xs={12} md={6}>
-                <Typography variant="h6">Protection Summary</Typography>
-                <Typography variant="body2" color="text.secondary" gutterBottom>
-                  Overall data protection status
-                </Typography>
-                <Box sx={{ display: "flex", alignItems: "center", mt: 1 }}>
-                  <DataUsage color="primary" sx={{ fontSize: 40, mr: 2 }} />
-                  <Box>
-                    <Typography variant="body2">
+        {/* Tab 1: My Data */}
+        <TabPanel value={currentTab} index={0}>
+          {/* Protection Summary - Horizontal layout */}
+          <Card sx={{ mb: 3, boxShadow: 2 }}>
+            <CardContent sx={{ py: 2 }}>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 3 }}>
+                {/* Left side - Title */}
+                <Box sx={{ minWidth: 200 }}>
+                  <Typography variant="h6">Protection Summary</Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Overall data protection status
+                  </Typography>
+                </Box>
+
+                {/* Vertical divider */}
+                <Box
+                  sx={{
+                    width: 2,
+                    height: 50,
+                    bgcolor: "grey.300",
+                    borderRadius: 1,
+                  }}
+                />
+
+                {/* Middle - Progress indicator */}
+                <Box
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 2,
+                    flex: 1,
+                  }}
+                >
+                  <Box
+                    sx={{
+                      width: 50,
+                      height: 50,
+                      borderRadius: "50%",
+                      border: 3,
+                      borderColor:
+                        protectionPercentage >= 75
+                          ? "success.main"
+                          : protectionPercentage >= 50
+                            ? "warning.main"
+                            : "error.main",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Typography variant="body1" fontWeight="bold">
+                      {protectionPercentage}%
+                    </Typography>
+                  </Box>
+                  <Box sx={{ flex: 1 }}>
+                    <Typography variant="body2" sx={{ mb: 0.5 }}>
                       {protectedFields} of {totalFields} items protected
                     </Typography>
-                    <ProgressBar
+                    <LinearProgress
+                      variant="determinate"
                       value={protectionPercentage}
                       color={
-                        protectionPercentage > 70
+                        protectionPercentage >= 75
                           ? "success"
-                          : protectionPercentage > 30
-                          ? "warning"
-                          : "error"
+                          : protectionPercentage >= 50
+                            ? "warning"
+                            : "error"
                       }
+                      sx={{ height: 6, borderRadius: 5 }}
                     />
                   </Box>
                 </Box>
-              </Grid>
-            </Grid>
-          </CardContent>
-        </Card>
 
-        {Object.entries(data).length === 0 ? (
-          <Alert severity="info">
-            No personal data found. This could be because your tax ID is not
-            recognized by any controllers, or there might be an issue connecting
-            to the data sources.
-          </Alert>
-        ) : (
-          <Grid container spacing={3}>
-            {Object.entries(data).map(([source, sourceData]) => {
-              // Calculate stats for this source
-              let totalItems = 0;
-              let protectedItems = 0;
-              
-              Object.entries(sourceData).forEach(([entityType, entityData]) => {
-                if (entityType === "Person") {
-                  const personProperties = Object.keys(entityData);
-                  totalItems += personProperties.length;
-                  protectedItems += personProperties.filter(property => 
-                    isPropertyProtected(source, property)
-                  ).length;
-                } else {
-                  if (Array.isArray(entityData)) {
-                    totalItems += entityData.length;
-                    protectedItems += entityData.filter(entity => 
-                      isEntityProtected(source, entityType, entity.entityId)
-                    ).length;
+                {/* Vertical divider */}
+                <Box
+                  sx={{
+                    width: 2,
+                    height: 50,
+                    bgcolor: "grey.300",
+                    borderRadius: 1,
+                  }}
+                />
+
+                {/* Right side - Action buttons */}
+                <Box sx={{ display: "flex", gap: 1.5, alignItems: "center" }}>
+                  {totalFields - protectedFields > 0 ? (
+                    <Button
+                      variant="contained"
+                      color="primary"
+                      startIcon={<LockIcon />}
+                      onClick={() => setProtectAllDialogOpen(true)}
+                      disabled={policyGroups.length === 0}
+                      sx={{ whiteSpace: "nowrap" }}
+                    >
+                      Protect All Unprotected
+                    </Button>
+                  ) : (
+                    <Chip
+                      icon={<Security />}
+                      label="All Data Protected"
+                      color="success"
+                      variant="filled"
+                      sx={{
+                        height: 36,
+                        fontSize: "0.875rem",
+                        fontWeight: 500,
+                        px: 1,
+                      }}
+                    />
+                  )}
+                  <DataExport
+                    data={data}
+                    user={user}
+                    policyStatus={policyStatus}
+                    policyGroups={policyGroups}
+                  />
+                </Box>
+              </Box>
+            </CardContent>
+          </Card>
+
+          {/* Data Display */}
+          {Object.keys(data).length === 0 && (
+            <Alert severity="info">
+              No data available. Connect databases to see your personal
+              information.
+            </Alert>
+          )}
+
+          {Object.keys(data).length > 0 && (
+            <Grid container spacing={2}>
+              {Object.entries(data).map(([source, sourceData]) => {
+                const searchTerm = searchTerms[source] || "";
+                const filterTab = filterTabs[source] || 0;
+
+                // Calculate per-source stats
+                let sourceTotal = 0;
+                let sourceProtected = 0;
+
+                Object.entries(sourceData).forEach(
+                  ([entityType, entityData]) => {
+                    if (entityType === "Person") {
+                      const personProperties = Object.keys(entityData);
+                      sourceTotal += personProperties.length;
+                      sourceProtected += personProperties.filter((property) =>
+                        isPropertyProtected(source, property)
+                      ).length;
+                    } else if (Array.isArray(entityData)) {
+                      sourceTotal += entityData.length;
+                      sourceProtected += entityData.filter((entity) =>
+                        isEntityProtected(source, entityType, entity.entityId)
+                      ).length;
+                    }
                   }
-                }
-              });
+                );
 
-              const protectionPercentage = totalItems > 0 ? (protectedItems / totalItems) * 100 : 0;
-              const searchTerm = searchTerms[source] || "";
-              const filterTab = filterTabs[source] || 0;
+                const sourceProtectionPercent =
+                  sourceTotal > 0
+                    ? Math.round((sourceProtected / sourceTotal) * 100)
+                    : 0;
 
-              return (
-                <Grid item xs={12} key={source}>
-                  <Card sx={{ height: "100%", display: "flex", flexDirection: "column" }}>
-                    <CardHeader title={formatSourceName(source)} sx={{ pb: 0 }} />
-                    
-                    <CardContent sx={{ pt: 1, pb: 1 }}>
-                      <Stack direction="row" spacing={2} alignItems="center" sx={{ mb: 2 }}>
-                        <Box sx={{ display: "flex", alignItems: "center" }}>
-                          <Storage color="primary" sx={{ mr: 1 }} />
-                          <Typography variant="body2" color="text.secondary">
-                            {totalItems} data items
+                return (
+                  <Grid item xs={12} key={source}>
+                    <Card sx={{ boxShadow: 2 }}>
+                      <CardContent>
+                        <Box
+                          sx={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 1.5,
+                            mb: 1,
+                          }}
+                        >
+                          <BusinessIcon color="action" sx={{ fontSize: 28 }} />
+                          <Typography variant="h6" fontWeight="600">
+                            {formatSourceName(source)}
                           </Typography>
                         </Box>
-                        <Box sx={{ display: "flex", alignItems: "center" }}>
-                          <Lock color="primary" sx={{ mr: 1 }} />
+
+                        {/* Inline stats */}
+                        <Box
+                          sx={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 2,
+                            mb: 2,
+                          }}
+                        >
+                          <Box
+                            sx={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 0.5,
+                            }}
+                          >
+                            <DataUsageIcon fontSize="small" color="action" />
+                            <Typography variant="body2" color="text.secondary">
+                              {sourceTotal} data items
+                            </Typography>
+                          </Box>
                           <Typography variant="body2" color="text.secondary">
-                            {protectedItems} protected
+                            |
                           </Typography>
-                        </Box>
-                        <Box sx={{ display: "flex", alignItems: "center", ml: "auto" }}>
-                          <Typography variant="body2" color="text.secondary" sx={{ mr: 1 }}>
+                          <Box
+                            sx={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 0.5,
+                            }}
+                          >
+                            <Lock fontSize="small" color="primary" />
+                            <Typography variant="body2" color="text.secondary">
+                              {sourceProtected} protected
+                            </Typography>
+                          </Box>
+                          <Typography variant="body2" color="text.secondary">
                             Protection:
                           </Typography>
-                          <ProgressBar
-                            value={protectionPercentage}
-                            color={
-                              protectionPercentage > 70 ? "success" :
-                              protectionPercentage > 30 ? "warning" : "error"
-                            }
-                          />
+                          <Box sx={{ flex: 1, maxWidth: 200 }}>
+                            <LinearProgress
+                              variant="determinate"
+                              value={sourceProtectionPercent}
+                              color={
+                                sourceProtectionPercent >= 75
+                                  ? "success"
+                                  : sourceProtectionPercent >= 50
+                                    ? "warning"
+                                    : "error"
+                              }
+                              sx={{ height: 6, borderRadius: 5 }}
+                            />
+                          </Box>
+                          <Typography variant="body2" color="text.secondary">
+                            {sourceProtectionPercent}%
+                          </Typography>
                         </Box>
-                      </Stack>
-                    </CardContent>
-                    
-                    <Divider />
-                    <Box sx={{ display: "flex", p: 2, alignItems: "center" }}>
-                      <TextField
-                        placeholder="Search data..."
-                        variant="outlined"
-                        size="small"
-                        value={searchTerm}
-                        onChange={(e) => handleSearchChange(source, e.target.value)}
-                        InputProps={{
-                          startAdornment: (
-                            <InputAdornment position="start">
-                              <Search />
-                            </InputAdornment>
-                          ),
-                        }}
-                        sx={{ mr: 2 }}
-                      />
-                      <Tabs
-                        value={filterTab}
-                        onChange={(e, newValue) => handleTabChange(source, newValue)}
-                        sx={{ ml: "auto" }}
-                        indicatorColor="primary"
-                        textColor="primary"
-                        size="small"
-                      >
-                        <Tab label="All" />
-                        <Tab label="Protected" />
-                        <Tab label="Unprotected" />
-                      </Tabs>
-                    </Box>
-                    <Divider />
 
-                    <TableContainer component={Box} sx={{ flexGrow: 1, overflowY: "auto", maxHeight: "600px" }}>
-                      <Table size="small" stickyHeader>
-                        <TableHead>
-                          <TableRow>
-                            <StyledTableCell width="200px">Property</StyledTableCell>
-                            <StyledTableCell>Value</StyledTableCell>
-                            <StyledTableCell align="right" width="120px">Policy</StyledTableCell>
-                            <StyledTableCell align="center" width="70px">Status</StyledTableCell>
-                          </TableRow>
-                        </TableHead>
-                        <TableBody>
-                          {renderSourceDataAsTable(source, sourceData, searchTerm, filterTab)}
-                        </TableBody>
-                      </Table>
-                    </TableContainer>
-                  </Card>
-                </Grid>
-              );
-            })}
-          </Grid>
-        )}
+                        {/* Search and Filter tabs */}
+                        <Box
+                          sx={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            mb: 2,
+                          }}
+                        >
+                          <TextField
+                            size="small"
+                            placeholder="Search data..."
+                            value={searchTerm}
+                            onChange={(e) =>
+                              handleSearchChange(source, e.target.value)
+                            }
+                            InputProps={{
+                              startAdornment: (
+                                <InputAdornment position="start">
+                                  <Search fontSize="small" />
+                                </InputAdornment>
+                              ),
+                            }}
+                            sx={{ width: 300 }}
+                          />
 
-        {/* Policy management dialog */}
-        <Dialog
-          open={policyDialogOpen}
-          onClose={() => {
-            handlePolicyDialogClose();
-            setSelectedDataForPolicy(null);
-          }}
-          maxWidth="lg"
-          fullWidth
-        >
-          <DialogTitle>Manage Data Policies</DialogTitle>
-          <DialogContent>
-            <PolicyGroupsManager
-              data={data}
-              userId={user?.id}
-              initialSelectedData={
-                selectedDataForPolicy
-                  ? {
-                      [selectedDataForPolicy.source]: [
-                        selectedDataForPolicy.property,
-                      ],
+                          <Tabs
+                            value={filterTab}
+                            onChange={(e, newValue) =>
+                              handleFilterTabChange(source, newValue)
+                            }
+                          >
+                            <Tab label="ALL" />
+                            <Tab label="PROTECTED" />
+                            <Tab label="UNPROTECTED" />
+                          </Tabs>
+                        </Box>
+
+                        <TableContainer>
+                          <Table size="small">
+                            <TableHead>
+                              <TableRow>
+                                <StyledTableCell>Property</StyledTableCell>
+                                <StyledTableCell>Value</StyledTableCell>
+                                <StyledTableCell align="right">
+                                  Policy
+                                </StyledTableCell>
+                                <StyledTableCell align="center">
+                                  Status
+                                </StyledTableCell>
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              {(() => {
+                                // Get all rows (filtered by search and tab)
+                                const allRows = renderSourceDataAsTable(
+                                  source,
+                                  sourceData,
+                                  searchTerm,
+                                  filterTab
+                                );
+
+                                // Get pagination settings for this source
+                                const page = sourcePages[source] || 0;
+                                const rowsPerPage = sourceRowsPerPage[source] || 25;
+
+                                // If allRows is not an array, return it as-is (e.g., "No data" message)
+                                if (!Array.isArray(allRows)) {
+                                  return allRows;
+                                }
+
+                                // Slice rows for current page
+                                return allRows.slice(
+                                  page * rowsPerPage,
+                                  page * rowsPerPage + rowsPerPage
+                                );
+                              })()}
+                            </TableBody>
+                          </Table>
+                        </TableContainer>
+                        <TablePagination
+                          component="div"
+                          count={(() => {
+                            const allRows = renderSourceDataAsTable(
+                              source,
+                              sourceData,
+                              searchTerm,
+                              filterTab
+                            );
+                            return Array.isArray(allRows) ? allRows.length : 0;
+                          })()}
+                          page={sourcePages[source] || 0}
+                          onPageChange={(event, newPage) =>
+                            handleSourcePageChange(source, newPage)
+                          }
+                          rowsPerPage={sourceRowsPerPage[source] || 25}
+                          onRowsPerPageChange={(event) =>
+                            handleSourceRowsPerPageChange(source, event)
+                          }
+                          rowsPerPageOptions={[10, 25, 50, 100]}
+                        />
+                      </CardContent>
+                    </Card>
+                  </Grid>
+                );
+              })}
+            </Grid>
+          )}
+
+          {/* Policy management dialog */}
+          <Dialog
+            open={policyDialogOpen}
+            onClose={() => {
+              handlePolicyDialogClose();
+              setSelectedDataForPolicy(null);
+            }}
+            maxWidth="md"
+            fullWidth
+          >
+            <DialogTitle>Manage Data Policies</DialogTitle>
+            <DialogContent dividers>
+              <PolicyGroupsManager
+                data={data}
+                userId={user?.id}
+                selectedDataForPolicy={selectedDataForPolicy}
+                initialSelectedData={
+                  selectedDataForPolicy?.type === "entity"
+                    ? {
+                      entities: {
+                        [selectedDataForPolicy.source]: [
+                          selectedDataForPolicy.entityId,
+                        ],
+                      },
                     }
-                  : undefined
-              }
-            />
-          </DialogContent>
-        </Dialog>
+                    : selectedDataForPolicy?.type === "property"
+                      ? {
+                        properties: {
+                          [selectedDataForPolicy.source]: [
+                            selectedDataForPolicy.property,
+                          ],
+                        },
+                      }
+                      : selectedDataForPolicy
+                        ? {
+                          properties: {
+                            [selectedDataForPolicy.source]: [
+                              selectedDataForPolicy.property,
+                            ],
+                          },
+                        }
+                        : undefined
+                }
+              />
+            </DialogContent>
+          </Dialog>
 
-        {/* Policy details dialog */}
-        <PolicyDetailsDialog
-          open={policyDetailsOpen}
-          onClose={() => setPolicyDetailsOpen(false)}
-          details={selectedPolicyDetails}
-        />
+          {/* Policy details dialog */}
+          <PolicyDetailsDialog
+            open={policyDetailsOpen}
+            onClose={() => setPolicyDetailsOpen(false)}
+            details={selectedPolicyDetails}
+          />
+
+          {/* Protect All Dialog */}
+          <ProtectAllDataDialog
+            open={protectAllDialogOpen}
+            onClose={() => setProtectAllDialogOpen(false)}
+            data={data}
+            policyGroups={policyGroups}
+            user={user}
+            isPropertyProtected={isPropertyProtected}
+            isEntityProtected={isEntityProtected}
+            onSuccess={handleProtectAllSuccess}
+          />
+        </TabPanel>
+
+        {/* Tab 2: Access History */}
+        <TabPanel value={currentTab} index={1}>
+          <SubjectAccessHistory
+            subjectId={user?.id}
+            controllers={controllers}
+          />
+        </TabPanel>
       </Box>
+      {/* Snackbar for notifications */}
+      <Snackbar
+        open={snackbar.open}
+        autoHideDuration={6000}
+        onClose={() => setSnackbar({ ...snackbar, open: false })}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        <Alert
+          onClose={() => setSnackbar({ ...snackbar, open: false })}
+          severity={snackbar.severity}
+          variant="filled"
+          sx={{ width: "100%" }}
+        >
+          {snackbar.message}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 };

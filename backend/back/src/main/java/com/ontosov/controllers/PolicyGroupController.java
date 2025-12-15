@@ -7,6 +7,8 @@ import com.ontosov.dto.PolicyStatusDTO;
 import com.ontosov.services.ODRLService;
 import com.ontosov.services.PolicyGroupService;
 import com.ontosov.services.PolicyTemplateService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -18,6 +20,7 @@ import java.util.Set;
 @RestController
 @RequestMapping("/api/policy-groups")
 public class PolicyGroupController {
+    private static final Logger log = LoggerFactory.getLogger(ODRLService.class);
 
     @Autowired
     private PolicyGroupService policyGroupService;
@@ -94,6 +97,48 @@ public class PolicyGroupController {
             @PathVariable String groupId,
             @RequestBody PolicyAssignmentDTO assignmentDTO,
             @RequestParam Long subjectId) {
+
+        log.info("=== ASSIGNMENT REQUEST RECEIVED ===");
+        log.info("Group ID: {}", groupId);
+        log.info("Subject ID: {}", subjectId);
+        log.info("Assignment DTO: {}", assignmentDTO);
+
+        try {
+            // Get the policy group details first (outside transaction)
+            List<PolicyGroupDTO> groups = policyGroupService.getPolicyGroupsBySubject(subjectId);
+            PolicyGroupDTO policyGroup = groups.stream()
+                    .filter(g -> g.getId().equals(groupId))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("Policy group not found"));
+
+            // Do everything in one transaction
+            policyGroupService.assignDataToPolicy(groupId, assignmentDTO, policyGroup, subjectId);
+
+            return ResponseEntity.ok().build();
+        } catch (IllegalArgumentException e) {
+            log.error("Bad request in policy assignment: {}", e.getMessage(), e);
+            return ResponseEntity.badRequest().build();
+        } catch (Exception e) {
+            log.error("Internal error in policy assignment: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    /**
+     * Bulk assign policy to all unprotected data for a subject
+     * The frontend sends the list of unprotected items since it already has this info
+     */
+    @PostMapping("/{groupId}/assign-all-unprotected")
+    public ResponseEntity<?> assignAllUnprotectedData(
+            @PathVariable String groupId,
+            @RequestBody PolicyAssignmentDTO assignmentDTO,
+            @RequestParam Long subjectId) {
+
+        log.info("=== BULK ASSIGNMENT REQUEST RECEIVED ===");
+        log.info("Group ID: {}", groupId);
+        log.info("Subject ID: {}", subjectId);
+        log.info("Assignment DTO: {}", assignmentDTO);
+
         try {
             // Get the policy group details
             List<PolicyGroupDTO> groups = policyGroupService.getPolicyGroupsBySubject(subjectId);
@@ -102,27 +147,45 @@ public class PolicyGroupController {
                     .findFirst()
                     .orElseThrow(() -> new IllegalArgumentException("Policy group not found"));
 
-            // Assign data to policy and generate ODRL policies
-            policyGroupService.assignDataToPolicy(groupId, assignmentDTO, subjectId);
-            odrlService.generatePoliciesFromAssignment(groupId, policyGroup, assignmentDTO, subjectId);
+            // Use existing assignment method
+            policyGroupService.assignDataToPolicy(groupId, assignmentDTO, policyGroup, subjectId);
 
-            return ResponseEntity.ok().build();
+            // Calculate totals for response
+            int propertiesCount = assignmentDTO.getPropertyAssignments() != null
+                    ? assignmentDTO.getPropertyAssignments().values().stream().mapToInt(Set::size).sum()
+                    : 0;
+            int entitiesCount = assignmentDTO.getEntityAssignments() != null
+                    ? assignmentDTO.getEntityAssignments().values().stream().mapToInt(Set::size).sum()
+                    : 0;
+            int totalAssigned = propertiesCount + entitiesCount;
+
+            log.info("Successfully assigned {} items", totalAssigned);
+
+            return ResponseEntity.ok(Map.of(
+                    "message", "Successfully protected " + totalAssigned + " unprotected data elements",
+                    "propertiesProtected", propertiesCount,
+                    "entitiesProtected", entitiesCount,
+                    "totalProtected", totalAssigned
+            ));
+
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().build();
+            log.error("Bad request in bulk assignment: {}", e.getMessage(), e);
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
-            return ResponseEntity.internalServerError().build();
+            log.error("Internal error in bulk assignment: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(Map.of("error", e.getMessage()));
         }
     }
 
     @GetMapping("/{groupId}/assignments")
-    public ResponseEntity<Map<String, Set<String>>> getPolicyGroupAssignments(
+    public ResponseEntity<Map<String, Object>> getPolicyGroupAssignments(
             @PathVariable String groupId,
             @RequestParam Long subjectId) {
         try {
-            Map<String, Set<String>> assignments = odrlService.getAssignmentsForPolicyGroup(groupId, subjectId);
+            Map<String, Object> assignments = odrlService.getAssignmentsForPolicyGroup(groupId, subjectId);
             return ResponseEntity.ok(assignments);
         } catch (Exception e) {
-            e.printStackTrace();  // Log the error for debugging
+            log.error("Error fetching assignments for group {}: {}", groupId, e.getMessage(), e);
             return ResponseEntity.internalServerError().build();
         }
     }

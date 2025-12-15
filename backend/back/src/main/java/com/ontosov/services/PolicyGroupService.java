@@ -47,8 +47,19 @@ public class PolicyGroupService {
     private final Property allowAiTrainingProperty;
     private final Property aiAlgorithmProperty;
 
+    // Transformation properties (ODS)
+    private final Property transformationsProperty;
+
+    private final Property hasDataAssignmentProperty;
+    private final Property dataSourcePropertyCached;
+    private final Property dataPropertyPropertyCached;
+    private final Property entityIdPropertyCached;
+    private final Property assignmentTypeProperty;
+
     @Autowired
     private ODRLService odrlService;
+    @Autowired
+    private BlockchainService blockchainService;
 
     public PolicyGroupService(@Value("${ontosov.triplestore.path:src/main/resources/triplestore}") String triplestorePath) {
         // Create directory if it doesn't exist
@@ -83,6 +94,15 @@ public class PolicyGroupService {
         this.aiRestrictionsProperty = policyModel.createProperty(ONTOSOV_NS, "aiRestrictions");
         this.allowAiTrainingProperty = policyModel.createProperty(ONTOSOV_NS, "allowAiTraining");
         this.aiAlgorithmProperty = policyModel.createProperty(ONTOSOV_NS, "aiAlgorithm");
+
+        // Define transformation properties
+        this.transformationsProperty = policyModel.createProperty(ONTOSOV_NS, "transformations");
+
+        this.hasDataAssignmentProperty = policyModel.createProperty(ONTOSOV_NS, "hasDataAssignment");
+        this.dataSourcePropertyCached = policyModel.createProperty(ONTOSOV_NS, "dataSource");
+        this.dataPropertyPropertyCached = policyModel.createProperty(ONTOSOV_NS, "dataProperty");
+        this.entityIdPropertyCached = policyModel.createProperty(ONTOSOV_NS, "entityId");
+        this.assignmentTypeProperty = policyModel.createProperty(ONTOSOV_NS, "assignmentType");
     }
 
     public String createPolicyGroup(PolicyGroupDTO policyGroupDTO, Long subjectId) {
@@ -183,6 +203,21 @@ public class PolicyGroupService {
                 }
 
                 policyGroup.addProperty(aiRestrictionsProperty, aiRestriction);
+            }
+
+            // Add transformations (ODS actions)
+            if (policyGroupDTO.getTransformations() != null && !policyGroupDTO.getTransformations().isEmpty()) {
+                for (String transformation : policyGroupDTO.getTransformations()) {
+                    policyGroup.addProperty(transformationsProperty, transformation);
+                }
+            }
+
+            // Record policy on blockchain
+            try {
+                recordPolicyOnBlockchain(policyGroupId, policyModel, subjectId);
+            } catch (Exception e) {
+                System.err.println("Warning: Failed to record policy on blockchain: " + e.getMessage());
+                // Don't fail the whole operation if blockchain fails
             }
 
             dataset.commit();
@@ -357,6 +392,21 @@ public class PolicyGroupService {
 
                     dto.setAiRestrictions(aiRestrictions);
 
+                    // Get transformations
+                    List<String> transformations = new ArrayList<>();
+                    StmtIterator transformationsIterator = policyModel.listStatements(
+                            groupResource,
+                            transformationsProperty,
+                            (RDFNode) null
+                    );
+
+                    while (transformationsIterator.hasNext()) {
+                        Statement stmt = transformationsIterator.next();
+                        transformations.add(stmt.getString());
+                    }
+
+                    dto.setTransformations(transformations);
+
                     result.add(dto);
                 }
             }
@@ -480,6 +530,12 @@ public class PolicyGroupService {
 
                 policyGroup.addProperty(aiRestrictionsProperty, aiRestriction);
             }
+            // Record updated policy on blockchain
+            try {
+                recordPolicyOnBlockchain(groupId, policyModel, subjectId);
+            } catch (Exception e) {
+                System.err.println("Warning: Failed to record policy update on blockchain: " + e.getMessage());
+            }
 
             dataset.commit();
         } catch (Exception e) {
@@ -502,9 +558,12 @@ public class PolicyGroupService {
                 throw new IllegalArgumentException("Policy group not found or access denied");
             }
 
+            // FIRST: Clean up related ODRL policies (before deleting the policy group)
+            // This needs to happen within the same transaction
+            odrlService.cleanupPoliciesForGroupInTransaction(groupId, subjectId);
+
             // Remove all data assignments for this group
-            Property hasDataAssignmentProperty = policyModel.createProperty(ONTOSOV_NS, "hasDataAssignment");
-            StmtIterator assignmentIterator = policyModel.listStatements(policyGroup, hasDataAssignmentProperty, (RDFNode)null);
+            StmtIterator assignmentIterator = policyModel.listStatements(policyGroup, hasDataAssignmentProperty, (RDFNode) null);
             while (assignmentIterator.hasNext()) {
                 Statement stmt = assignmentIterator.next();
                 Resource assignment = stmt.getObject().asResource();
@@ -514,10 +573,18 @@ public class PolicyGroupService {
             // Remove all statements about this policy group
             policyModel.removeAll(policyGroup, null, null);
 
+            // Now commit everything together
             dataset.commit();
 
-            // Also tell the ODRLService to clean up related ODRL policies
-            odrlService.cleanupPoliciesForGroup(groupId, subjectId);
+            // Mark policy as deleted on blockchain
+            try {
+                String subjectAddress = "0x" + String.format("%040x", subjectId);
+                blockchainService.deletePolicy(subjectAddress, groupId);
+                System.out.println("Policy marked as deleted on blockchain: " + groupId);
+            } catch (Exception e) {
+                System.err.println("Warning: Failed to mark policy as deleted on blockchain: " + e.getMessage());
+            }
+
         } catch (Exception e) {
             dataset.abort();
             throw new RuntimeException("Failed to delete policy group: " + e.getMessage(), e);
@@ -526,46 +593,69 @@ public class PolicyGroupService {
         }
     }
 
-    public void assignDataToPolicy(String groupId, PolicyAssignmentDTO assignmentDTO, Long subjectId) {
+    public void assignDataToPolicy(String groupId, PolicyAssignmentDTO assignmentDTO,
+                                   PolicyGroupDTO policyGroup, Long subjectId) {
         dataset.begin(ReadWrite.WRITE);
 
         try {
-            Resource policyGroup = policyModel.getResource(ONTOSOV_NS + groupId);
+            Resource policyGroupResource = policyModel.getResource(ONTOSOV_NS + groupId);
 
             // Check if group exists and belongs to the subject
-            if (!policyGroup.hasProperty(RDF.type, policyGroupClass) ||
-                    !policyGroup.hasProperty(ownerProperty, policyModel.createResource(ONTOSOV_NS + "subject-" + subjectId))) {
+            if (!policyGroupResource.hasProperty(RDF.type, policyGroupClass) ||
+                    !policyGroupResource.hasProperty(ownerProperty, policyModel.createResource(ONTOSOV_NS + "subject-" + subjectId))) {
                 throw new IllegalArgumentException("Policy group not found or access denied");
             }
 
             // Clear previous data assignments for this group
-            Property hasDataAssignmentProperty = policyModel.createProperty(ONTOSOV_NS, "hasDataAssignment");
-            policyGroup.removeAll(hasDataAssignmentProperty);
+            policyGroupResource.removeAll(hasDataAssignmentProperty);
 
-            // Create new data assignments
-            for (Map.Entry<String, Set<String>> entry : assignmentDTO.getDataAssignments().entrySet()) {
-                String dataSource = entry.getKey();
-                Set<String> properties = entry.getValue();
+            // Create new property assignments
+            if (assignmentDTO.getPropertyAssignments() != null) {
+                for (Map.Entry<String, Set<String>> entry : assignmentDTO.getPropertyAssignments().entrySet()) {
+                    String dataSource = entry.getKey();
+                    Set<String> properties = entry.getValue();
 
-                for (String property : properties) {
-                    // Create a resource representing this data assignment
-                    Resource dataAssignment = policyModel.createResource();
-                    dataAssignment.addProperty(policyModel.createProperty(ONTOSOV_NS, "dataSource"), dataSource);
-                    dataAssignment.addProperty(policyModel.createProperty(ONTOSOV_NS, "dataProperty"), property);
+                    for (String property : properties) {
+                        Resource dataAssignment = policyModel.createResource();
+                        dataAssignment.addProperty(dataSourcePropertyCached, dataSource);
+                        dataAssignment.addProperty(dataPropertyPropertyCached, property);
+                        dataAssignment.addProperty(assignmentTypeProperty, "property");
+                        policyGroupResource.addProperty(hasDataAssignmentProperty, dataAssignment);
+                    }
+                }
+            }
 
-                    // Link it to the policy group
-                    policyGroup.addProperty(hasDataAssignmentProperty, dataAssignment);
+            // Create new entity assignments
+            if (assignmentDTO.getEntityAssignments() != null) {
+                for (Map.Entry<String, Set<String>> entry : assignmentDTO.getEntityAssignments().entrySet()) {
+                    String dataSource = entry.getKey();
+                    Set<String> entityIds = entry.getValue();
+
+                    for (String entityId : entityIds) {
+                        Resource dataAssignment = policyModel.createResource();
+                        dataAssignment.addProperty(dataSourcePropertyCached, dataSource);
+                        dataAssignment.addProperty(entityIdPropertyCached, entityId);
+                        dataAssignment.addProperty(assignmentTypeProperty, "entity");
+                        policyGroupResource.addProperty(hasDataAssignmentProperty, dataAssignment);
+                    }
                 }
             }
 
             // Update modified timestamp
-            updateProperty(policyGroup, modifiedProperty,
+            updateProperty(policyGroupResource, modifiedProperty,
                     LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
+
+            // Generate ODRL policies within the same transaction
+            odrlService.generatePoliciesFromAssignment(groupId, policyGroup, assignmentDTO, subjectId);
+            System.out.println("=== ASSIGNING POLICY ===");
+            System.out.println("Policy Group ID: " + groupId);
+            System.out.println("Subject ID: " + subjectId);
+            System.out.println("PropertyAssignments: " + assignmentDTO.getPropertyAssignments());
 
             dataset.commit();
         } catch (Exception e) {
             dataset.abort();
-            throw new RuntimeException("Failed to assign data to policy group: " + e.getMessage(), e);
+            throw new RuntimeException("Failed to assign data and generate policies: " + e.getMessage(), e);
         } finally {
             dataset.end();
         }
@@ -575,6 +665,53 @@ public class PolicyGroupService {
         resource.removeAll(property);
         if (value != null && !value.isEmpty()) {
             resource.addProperty(property, value);
+        }
+    }
+
+    /**
+     * Record a policy on the blockchain
+     */
+    private void recordPolicyOnBlockchain(String policyGroupId, Model policyModel, Long subjectId) {
+        try {
+            // Get the policy group resource
+            Resource policyGroup = policyModel.getResource(ONTOSOV_NS + policyGroupId);
+
+            // Serialize the policy to a string for hashing
+            StringBuilder policyContent = new StringBuilder();
+            policyContent.append("PolicyGroup:").append(policyGroupId).append(";");
+
+            // Add permissions
+            StmtIterator permIter = policyGroup.listProperties(permissionProperty);
+            while (permIter.hasNext()) {
+                Statement stmt = permIter.next();
+                policyContent.append(stmt.toString()).append(";");
+            }
+
+            // Add constraints
+            Statement constraintStmt = policyGroup.getProperty(constraintProperty);
+            if (constraintStmt != null) {
+                policyContent.append(constraintStmt.toString()).append(";");
+            }
+
+            // Calculate hash
+            byte[] policyHash = blockchainService.hashPolicy(policyContent.toString());
+
+            // Generate blockchain address for subject (simplified - using subject ID)
+            // In production, you'd have a proper mapping of subject ID to blockchain address
+            String subjectAddress = "0x" + String.format("%040x", subjectId);
+
+            // Record on blockchain
+            String txHash = blockchainService.recordPolicy(subjectAddress, policyGroupId, policyHash);
+
+            if (txHash != null) {
+                System.out.println("Policy recorded on blockchain. TX: " + txHash);
+            } else {
+                System.err.println("Failed to record policy on blockchain");
+            }
+
+        } catch (Exception e) {
+            System.err.println("Error recording policy on blockchain: " + e.getMessage());
+            e.printStackTrace();
         }
     }
 }
